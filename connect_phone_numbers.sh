@@ -18,6 +18,9 @@ help() {
     instance  REGION  INSTANCE_ID  ALIAS  STATUS  CREATED
     number    REGION  PHONE_NUMBER  TYPE  COUNTRY  PHONE_NUMBER_ID  TARGET
 
+ Exits non zero if any lookup failed, because a listing that could not see
+ everything must not read as "no numbers claimed".
+
 HELP
     exit 0
 }
@@ -45,19 +48,44 @@ if [ -n "$OPT_AWS_REGION" ]; then
     AWS_REGION=$OPT_AWS_REGION
 fi
 
-# Runs an aws command and prints its JSON. Connect is not offered in every
-# region, so a failure here is expected noise rather than an error worth
-# stopping for.
+# Real failures are recorded in a file rather than a variable. The lookups run
+# inside a pipeline, which bash executes in a subshell, so a counter variable
+# would lose every increment.
+FAILURES=$(mktemp)
+trap 'rm -f "$FAILURES"' EXIT
+
+# Runs an aws command and prints its JSON.
+#
+# Amazon Connect is offered in roughly a third of all regions, so while
+# sweeping with -a most regions have no endpoint to reach. That case is
+# expected and stays quiet. An access denial is not the same thing and is
+# reported, because silently treating it as "no numbers" would hand back
+# exactly the reassuring empty result this script exists to disprove.
 aws_json() {
     local region=$1
     shift
 
-    local out
-    if ! out=$(aws --profile "$AWS_PROFILE" --region "$region" "$@" --output json 2>/dev/null); then
-        return 1
+    local out status
+    out=$(aws --profile "$AWS_PROFILE" --region "$region" "$@" --output json 2>&1)
+    status=$?
+
+    if [ "$status" -eq 0 ]; then
+        printf '%s' "$out"
+        return 0
     fi
 
-    echo "$out"
+    case $out in
+        *"Could not connect to the endpoint URL"* | \
+            *EndpointConnectionError* | \
+            *"not supported in this region"* | \
+            *"Unknown service"*)
+            return 1
+            ;;
+    esac
+
+    echo "warn: [$region] $1 $2: ${out##*$'\n'}" >&2
+    echo "$region $1 $2" >>"$FAILURES"
+    return 1
 }
 
 REGIONS=("$AWS_REGION")
@@ -80,5 +108,10 @@ for REGION in "${REGIONS[@]}"; do
             | ["number", $r, .PhoneNumber, .PhoneNumberType, .PhoneNumberCountryCode, .PhoneNumberId, (.TargetArn // "-")]
             | @tsv'
 done
+
+if [ -s "$FAILURES" ]; then
+    echo "warn: $(wc -l <"$FAILURES") lookup(s) failed, this listing is incomplete" >&2
+    exit 1
+fi
 
 # END
